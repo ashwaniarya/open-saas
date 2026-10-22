@@ -127,6 +127,20 @@ async function handleInvoicePaid(
       break;
     case PaymentPlanId.Pro:
     case PaymentPlanId.Hobby:
+      // Guard against late/retried invoice events: if the subscription is terminal,
+      // ignore this invoice.paid to prevent resurrecting a canceled subscription.
+      const subscriptionId = getInvoiceSubscriptionId(invoice);
+      if (subscriptionId) {
+        const liveSubscription =
+          await stripeApi.subscriptions.retrieve(subscriptionId);
+        if (isSubscriptionTerminal(liveSubscription.status)) {
+          console.info(
+            `Ignoring invoice.paid for terminal subscription ${subscriptionId}`,
+          );
+          return;
+        }
+      }
+
       await updateUserSubscription(
         {
           paymentProcessorUserId: customerId,
@@ -158,6 +172,15 @@ function getInvoicePriceId(invoice: Stripe.Invoice): Stripe.Price["id"] {
   return priceId;
 }
 
+function getInvoiceSubscriptionId(
+  invoice: Stripe.Invoice,
+): Stripe.Subscription["id"] | null {
+  if (typeof invoice.subscription === "string") {
+    return invoice.subscription;
+  }
+  return null;
+}
+
 async function handleCustomerSubscriptionUpdated(
   event: Stripe.CustomerSubscriptionUpdatedEvent,
   prismaUserDelegate: PrismaClient["user"],
@@ -170,25 +193,23 @@ async function handleCustomerSubscriptionUpdated(
     return;
   }
 
+  // Guard against out-of-order events: re-fetch the live subscription state from Stripe.
+  // If this subscription is already canceled or expired in Stripe, ignore the event.
+  // This prevents stale events from resurrecting canceled subscriptions.
+  const liveSubscription = await stripeApi.subscriptions.retrieve(
+    subscription.id,
+  );
+  if (isSubscriptionTerminal(liveSubscription.status)) {
+    console.info(
+      `Ignoring stale update for terminal subscription ${subscription.id}`,
+    );
+    return;
+  }
+
   const customerId = getCustomerId(subscription.customer);
   const paymentPlanId = getPaymentPlanIdByPaymentProcessorPlanId(
     getSubscriptionPriceId(subscription),
   );
-
-  // Guard against out-of-order events: once a subscription is canceled (Deleted),
-  // it cannot be reactivated. Stripe creates a new subscription ID for resubscribes.
-  // If we already have this subscription marked as Deleted, ignore this update event.
-  const currentUser = await prismaUserDelegate.findUnique({
-    where: { paymentProcessorUserId: customerId },
-    select: { subscriptionStatus: true },
-  });
-
-  if (currentUser?.subscriptionStatus === SubscriptionStatus.Deleted) {
-    console.info(
-      `Ignoring subscription update for ${customerId} - subscription is already canceled`,
-    );
-    return;
-  }
 
   const user = await updateUserSubscription(
     { paymentProcessorUserId: customerId, paymentPlanId, subscriptionStatus },
@@ -203,6 +224,10 @@ async function handleCustomerSubscriptionUpdated(
       html: "We hate to see you go. Here is a sweet offer...",
     });
   }
+}
+
+function isSubscriptionTerminal(status: Stripe.Subscription.Status): boolean {
+  return status === "canceled" || status === "incomplete_expired";
 }
 
 function getOpenSaasSubscriptionStatus(
@@ -256,6 +281,22 @@ async function handleCustomerSubscriptionDeleted(
 ): Promise<void> {
   const subscription = event.data.object;
   const customerId = getCustomerId(subscription.customer);
+
+  // Guard against out-of-order delete events: if the customer has another active
+  // subscription, don't downgrade them. This handles the case where a delayed
+  // deleted(sub_A) arrives after the user has resubscribed with sub_B.
+  const activeSubscriptions = await stripeApi.subscriptions.list({
+    customer: customerId,
+    status: "active",
+    limit: 1,
+  });
+
+  if (activeSubscriptions.data.length > 0) {
+    console.info(
+      `Ignoring delete of ${subscription.id}: customer ${customerId} has an active subscription`,
+    );
+    return;
+  }
 
   await updateUserSubscription(
     {
